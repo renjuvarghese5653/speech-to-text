@@ -3,6 +3,12 @@ title: Bolo Speech to Text
 sdk: docker
 app_port: 7860
 ---
+
+---
+title: Bolo Speech to Text
+sdk: docker
+app_port: 7860
+---
 # Bolo – Real-time multilingual Speech-to-Text
 
 Speak Hindi, English or a mix; words are transcribed live and can be saved, searched, edited and deleted.
