@@ -4,8 +4,11 @@
 - REST /api/transcriptions : CRUD for saved transcriptions (dashboard).
 """
 import asyncio
+import io
 import json
 import os
+import time
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -75,7 +78,11 @@ def to_dict(t: Transcription) -> dict:
 MODEL_SIZE = os.getenv("WHISPER_MODEL", "small")      # tiny / base / small / medium / large-v3
 LANG_MODE = os.getenv("LANG_MODE", "auto")            # auto | hi | en
 EN_BIAS = float(os.getenv("EN_BIAS", "1.3"))          # >1 favours English when Hindi/English are close
-PARTIALS = os.getenv("PARTIALS", "1") == "1"          # live interim text while speaking
+STT_BACKEND = os.getenv("STT_BACKEND", "local")       # local = faster-whisper on this machine | groq = Groq Whisper API
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "whisper-large-v3-turbo")   # or whisper-large-v3 (a bit more accurate)
+# Interim results cost extra API calls, and Groq's free tier allows ~20 requests/min, so off for groq.
+PARTIALS = os.getenv("PARTIALS", "0" if STT_BACKEND == "groq" else "1") == "1"
 BEAM = int(os.getenv("BEAM", "2"))                    # beam size for final text
 DEBUG = os.getenv("DEBUG_STT", "1") == "1"
 PROMPT = os.getenv("PROMPT") or None                  # optional hint; can leak into output, so off by default
@@ -131,9 +138,65 @@ def pick_language(audio: np.ndarray, prev: Optional[str] = None) -> str:
     return lang
 
 
+GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+LANG_NAMES = {"hindi": "hi", "english": "en", "urdu": "ur"}
+
+
+def to_wav(audio: np.ndarray) -> bytes:
+    pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    return bio.getvalue()
+
+
+def groq_call(wav: bytes, language: Optional[str]):
+    """One request to Groq's Whisper endpoint. Returns (text, detected_language_code)."""
+    import requests
+    data = {"model": GROQ_MODEL, "response_format": "verbose_json", "temperature": "0"}
+    if language:
+        data["language"] = language
+    if PROMPT:
+        data["prompt"] = PROMPT
+    for _ in range(3):
+        r = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                          files={"file": ("audio.wav", wav, "audio/wav")}, data=data, timeout=30)
+        if r.status_code == 429:  # free-tier rate limit: wait and retry
+            time.sleep(min(float(r.headers.get("retry-after", 2)), 5))
+            continue
+        r.raise_for_status()
+        j = r.json()
+        det = str(j.get("language", "")).lower()
+        return (j.get("text") or "").strip(), LANG_NAMES.get(det, det)
+    return "", ""
+
+
+def groq_transcribe(audio: np.ndarray, lang: Optional[str], prev: Optional[str]):
+    rms = float(np.sqrt(np.mean(audio ** 2)))
+    if rms < 0.005:
+        return "", lang or prev
+    wav = to_wav(audio)
+    forced = lang or (LANG_MODE if LANG_MODE in ("hi", "en") else None)
+    text, detected = groq_call(wav, forced)
+    if forced is None and detected not in ("hi", "en"):
+        # Accent confusion (Urdu, Tamil...): this app is Hindi/English, so redo it as Hindi.
+        text, _ = groq_call(wav, "hi")
+        detected = "hi"
+    if rms < 0.02 and text.lower() in HALLUCINATIONS:
+        text = ""
+    if DEBUG:
+        print(f"[groq:{forced or detected}] rms={rms:.3f} -> {text}")
+    return text, forced or detected
+
+
 def transcribe_audio(audio: np.ndarray, lang: Optional[str] = None, prev: Optional[str] = None,
                      partial: bool = False):
     """Returns (text, language_used)."""
+    if STT_BACKEND == "groq":
+        return groq_transcribe(audio, lang, prev)
     rms = float(np.sqrt(np.mean(audio ** 2)))
     if rms < 0.005:
         return "", lang or prev
@@ -159,14 +222,18 @@ def transcribe_audio(audio: np.ndarray, lang: Optional[str] = None, prev: Option
 # ---------- App ----------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    get_model()  # load at startup so the first sentence isn't slow
+    if STT_BACKEND == "groq":
+        if not GROQ_API_KEY:
+            print("WARNING: STT_BACKEND=groq but GROQ_API_KEY is not set")
+    else:
+        get_model()  # load at startup so the first sentence isn't slow
     yield
 
 
 app = FastAPI(title="Speech to Text", lifespan=lifespan)
 
 SR = 16000
-MIN_FLUSH = 1.0 * SR       # don't finalize shorter utterances
+MIN_FLUSH = float(os.getenv("MIN_FLUSH_SEC", "1.5" if STT_BACKEND == "groq" else "1.0")) * SR       # don't finalize shorter utterances
 MAX_FLUSH = 8 * SR         # force a cut on long monologues
 SILENCE_TAIL = int(0.5 * SR)
 SILENCE_RMS = 0.012
